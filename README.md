@@ -36,3 +36,6 @@ The input uses the Pi's internal pull-up. A press toggles between the current
 reading and a rolling 24-hour chart for the displayed sensor. The horizontal
 axis t is time and the vertical axis v is average charge time in µs. The
 four-pixel line connects valid batch means. All-failed batches break the line.
+
+To change the graph duration, edit `HISTORY_HOURS` at the top of `display.py`
+on the Pi, then run `sudo systemctl restart sensor-display`.

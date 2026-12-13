@@ -11,6 +11,8 @@ from PIL import Image, ImageDraw, ImageFont
 from luma.core.interface.serial import spi
 from luma.lcd.device import st7789
 
+HISTORY_HOURS = 24  # Graph window in hours; use a positive number.
+
 LOG = Path.home() / "sensor_collector.log"
 DATA = re.compile(rb"([\d-]+ [\d:,]+) DATA version=2 node=([0-9a-f]{16}) session=\d+ seq=\d+ status=-?\d+ us=(-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){9})\n")
 
@@ -60,7 +62,10 @@ def readings(path):
 
 
 def graph(path, node, now, font):
-    start = now - 86400
+    window_seconds = HISTORY_HOURS * 3600
+    if window_seconds <= 0:
+        raise ValueError("HISTORY_HOURS must be positive")
+    start = now - window_seconds
     points = []
     for file in [*sorted(path.parent.glob(path.name + ".[1-3]"), reverse=True), path]:
         try:
@@ -76,7 +81,7 @@ def graph(path, node, now, font):
     values = [v for _, v in points if v is not None]
     image = Image.new("RGB", (320, 240), "#10252b")
     draw = ImageDraw.Draw(image)
-    draw.text((10, 5), f"{node}   /   Last 24 hours", font=font, fill="white")
+    draw.text((10, 5), f"{node}   /   Last {HISTORY_HOURS:g} h", font=font, fill="white")
     draw.text((8, 33), "v (µs)", font=font, fill="#82e2c2")
     left, right, top, bottom = 68, 308, 65, 195
     lo = min(values, default=0)
@@ -88,14 +93,14 @@ def graph(path, node, now, font):
         draw.line((left, y, right, y), fill="#48636b")
         draw.text((left-5, y), f"{lo + frac*(hi-lo):.2f}", anchor="rm", font=font, fill="white")
     draw.line((left, top, left, bottom), fill="white")
-    for x, label, anchor in [(left, "−24h", "lt"), ((left+right)//2, "t (h)", "mt"), (right, "now", "rt")]:
+    for x, label, anchor in [(left, f"−{HISTORY_HOURS:g}h", "lt"), ((left+right)//2, "t (h)", "mt"), (right, "now", "rt")]:
         draw.text((x, bottom+10), label, anchor=anchor, font=font, fill="white")
     previous = None
     for t, v in sorted(points, key=lambda pair: pair[0]):
         if v is None:
             previous = None
             continue
-        x = round(left + (t-start)/86400 * (right-left))
+        x = round(left + (t-start)/window_seconds * (right-left))
         y = round(bottom - (v-lo)/(hi-lo) * (bottom-top))
         if previous:
             draw.line((previous, (x, y)), fill="#82e2c2", width=4)
