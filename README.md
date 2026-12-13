@@ -1,0 +1,30 @@
+# Pi sensor display
+
+A standalone Python panel for the 320 × 240 ST7789. Pillow draws the layout and
+luma.lcd sends it over SPI. Every two seconds the script checks the Pi collector
+log for a new complete DATA record. It shows the last six hex digits of the
+sensor ID, the mean of the valid charging times in µs, and the packet's local
+timestamp. Failed samples (-1) are skipped; an all-failed batch displays Failed.
+
+## Wiring (BCM / physical pin)
+
+CS 8/24, DC 25/22, RST 24/18, MOSI 10/19, SCLK 11/23, 3.3 V pin 1, ground pin 6.
+
+## Setup on the Raspberry Pi
+
+    git clone https://github.com/abdul2k10023/pi_sensor_display ~/pi_sensor_display
+    sudo apt-get install python3-luma.lcd python3-pil python3-rpi.gpio fonts-dejavu-core
+
+Enable SPI0 CE0. On Raspberry Pi OS, with the SPI0 pins free, run
+`sudo dtoverlay spi0-1cs` for the current boot and set
+`dtoverlay=spi0-1cs` under `[all]` in /boot/firmware/config.txt for future boots.
+Check that /dev/spidev0.0 exists. The service runs as abdul with spi and gpio access.
+
+    cd ~/pi_sensor_display
+    sudo install -m 644 sensor-display.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now sensor-display
+    journalctl -u sensor-display -n 20
+
+Input is ~/sensor_collector.log and its numbered rotations. To pause the LCD
+run `sudo systemctl stop sensor-display`. The collector and OTBR run independently.
