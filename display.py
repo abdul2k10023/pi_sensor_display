@@ -1,5 +1,6 @@
 """Show the latest completed Thread batch on a landscape ST7789 panel."""
 import os
+import RPi.GPIO as GPIO
 import re
 import time
 from datetime import datetime
@@ -55,18 +56,90 @@ def readings(path):
         except FileNotFoundError:
             pass
         yield latest
-        time.sleep(2)
+
+
+
+def graph(path, node, now, font):
+    start = now - 86400
+    points = []
+    for file in [*sorted(path.parent.glob(path.name + ".[1-3]"), reverse=True), path]:
+        try:
+            with file.open("rb") as stream:
+                for line in stream:
+                    row = parse(line)
+                    if row and row[0] == node:
+                        t = row[2].timestamp()
+                        if start <= t <= now:
+                            points.append((t, float(row[1]) if row[1] is not None else None))
+        except FileNotFoundError:
+            pass
+    values = [v for _, v in points if v is not None]
+    image = Image.new("RGB", (320, 240), "#10252b")
+    draw = ImageDraw.Draw(image)
+    draw.text((10, 5), f"{node}   /   Last 24 hours", font=font, fill="white")
+    draw.text((8, 33), "v (µs)", font=font, fill="#82e2c2")
+    left, right, top, bottom = 68, 308, 65, 195
+    lo = min(values, default=0)
+    hi = max(values, default=1)
+    pad = max(0.0625, (hi - lo) * 0.1)
+    lo, hi = max(0, lo - pad), hi + pad
+    for frac in (0, 0.5, 1):
+        y = round(bottom - frac * (bottom - top))
+        draw.line((left, y, right, y), fill="#48636b")
+        draw.text((left-5, y), f"{lo + frac*(hi-lo):.2f}", anchor="rm", font=font, fill="white")
+    draw.line((left, top, left, bottom), fill="white")
+    for x, label, anchor in [(left, "−24h", "lt"), ((left+right)//2, "t (h)", "mt"), (right, "now", "rt")]:
+        draw.text((x, bottom+10), label, anchor=anchor, font=font, fill="white")
+    previous = None
+    for t, v in sorted(points, key=lambda pair: pair[0]):
+        if v is None:
+            previous = None
+            continue
+        x = round(left + (t-start)/86400 * (right-left))
+        y = round(bottom - (v-lo)/(hi-lo) * (bottom-top))
+        if previous:
+            draw.line((previous, (x, y)), fill="#82e2c2", width=4)
+        draw.ellipse((x-2,y-2,x+2,y+2), fill="#82e2c2")
+        previous = (x, y)
+    if not values:
+        draw.text((left+5, top+15), "No valid readings", font=font, fill="white")
+    return image
 
 
 def main():
     panel = st7789(spi(port=0, device=0, gpio_DC=25, gpio_RST=24), width=320, height=240)
     font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
     small, large = (ImageFont.truetype(font, size) for size in (19, 40))
-    previous = object()
-    for reading in readings(LOG):
-        if previous == reading:
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(27, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+    stable = candidate = GPIO.input(27)
+    changed = time.monotonic()
+    history = False
+    source = readings(LOG)
+    previous = None
+    reading = None
+    next_read = 0
+    while True:
+        time.sleep(0.02)
+        tick = time.monotonic()
+        level = GPIO.input(27)
+        if level != candidate:
+            candidate, changed = level, tick
+        elif level != stable and tick - changed >= 0.05:
+            stable = level
+            if level == GPIO.LOW:
+                history = not history
+        if tick >= next_read:
+            reading = next(source)
+            next_read = tick + 2
+        now = time.time()
+        key = (reading, history, int(now // 60) if history else None)
+        if previous == key:
             continue
-        previous = reading
+        previous = key
+        if history:
+            panel.display(graph(LOG, reading[0] if reading else "------", now, small))
+            continue
         image = Image.new("RGB", (320, 240), "#10252b")
         draw = ImageDraw.Draw(image)
         node, mean, stamp = reading or ("------", None, None)

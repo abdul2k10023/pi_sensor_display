@@ -28,3 +28,11 @@ Check that /dev/spidev0.0 exists. The service runs as abdul with spi and gpio ac
 
 Input is ~/sensor_collector.log and its numbered rotations. To pause the LCD
 run `sudo systemctl stop sensor-display`. The collector and OTBR run independently.
+
+## History button
+
+Connect a normally open button between BCM GPIO27 (physical pin 13) and GND.
+The input uses the Pi's internal pull-up. A press toggles between the current
+reading and a rolling 24-hour chart for the displayed sensor. The horizontal
+axis t is time and the vertical axis v is average charge time in µs. The
+four-pixel line connects valid batch means. All-failed batches break the line.
