@@ -1,4 +1,5 @@
 """Show the latest completed Thread batch on a landscape ST7789 panel."""
+from dataclasses import dataclass
 import os
 import subprocess
 import signal
@@ -18,9 +19,31 @@ HISTORY_HOURS = 24  # Graph window in hours; use a positive number.
 
 DISPLAY_ON_SECONDS = 30
 POWER_PIN = 17
+DRY_US = Decimal("2")
+WET_US = Decimal("31")
+LOW_PERCENT = 10
+GREEN = "#50de88"
+RED = "#ff646e"
+AMBER = "#ffc267"
+BG = "#101b18"
+
+
+def moisture(mean):
+    return min(Decimal(100), max(Decimal(0), (mean - DRY_US) * 100 / (WET_US - DRY_US)))
+
+
+@dataclass(frozen=True)
+class Reading:
+    node: str
+    mean: Decimal | None
+    stamp: datetime
+    session: int
+    seq: int
+    status: int
+    valid: int
 
 LOG = Path.home() / "sensor_collector.log"
-DATA = re.compile(rb"([\d-]+ [\d:,]+) DATA version=2 node=([0-9a-f]{16}) session=\d+ seq=\d+ status=-?\d+ us=(-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){9})\n")
+DATA = re.compile(rb"([\d-]+ [\d:,]+) DATA version=2 node=([0-9a-f]{16}) session=(\d+) seq=(\d+) status=(-?\d+) us=(-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){9})\n")
 
 
 def parse(line):
@@ -30,10 +53,10 @@ def parse(line):
             stamp = datetime.strptime(match[1].decode(), "%Y-%m-%d %H:%M:%S,%f")
         except ValueError:
             return None
-        values = [Decimal(x.decode()) for x in match[3].split(b",")]
+        values = [Decimal(x.decode()) for x in match[6].split(b",")]
         valid = [x for x in values if x != -1]
         mean = sum(valid) / len(valid) if valid else None
-        return match[2][-6:].decode().upper(), mean, stamp
+        return Reading(match[2].decode().upper(), mean, stamp, int(match[3]), int(match[4]), int(match[5]), len(valid))
 
 
 def readings(path):
@@ -67,7 +90,7 @@ def readings(path):
 
 
 
-def graph(path, node, now, font):
+def graph(path, node, now, font, percent):
     window_seconds = HISTORY_HOURS * 3600
     if window_seconds <= 0:
         raise ValueError("HISTORY_HOURS must be positive")
@@ -78,22 +101,27 @@ def graph(path, node, now, font):
             with file.open("rb") as stream:
                 for line in stream:
                     row = parse(line)
-                    if row and row[0] == node:
-                        t = row[2].timestamp()
+                    if row and row.node == node:
+                        t = row.stamp.timestamp()
                         if start <= t <= now:
-                            points.append((t, float(row[1]) if row[1] is not None else None))
+                            value = row.mean
+                            if percent and value is not None:
+                                value = moisture(value)
+                            points.append((t, float(value) if value is not None else None))
         except FileNotFoundError:
             pass
     values = [v for _, v in points if v is not None]
-    image = Image.new("RGB", (320, 240), "#10252b")
+    image = Image.new("RGB", (320, 240), BG)
     draw = ImageDraw.Draw(image)
-    draw.text((10, 5), f"{node}   /   Last {HISTORY_HOURS:g} h", font=font, fill="white")
-    draw.text((8, 33), "v (µs)", font=font, fill="#82e2c2")
+    draw.text((10, 5), f"{'Moisture' if percent else 'Charge time'}   /   {HISTORY_HOURS:g} h", font=font, fill="white")
+    draw.text((8, 33), "v (%)" if percent else "v (µs)", font=font, fill="#82e2c2")
     left, right, top, bottom = 68, 308, 65, 195
     lo = min(values, default=0)
     hi = max(values, default=1)
     pad = max(0.0625, (hi - lo) * 0.1)
     lo, hi = max(0, lo - pad), hi + pad
+    if percent:
+        lo, hi = 0, 100
     for frac in (0, 0.5, 1):
         y = round(bottom - frac * (bottom - top))
         draw.line((left, y, right, y), fill="#48636b")
@@ -108,12 +136,56 @@ def graph(path, node, now, font):
             continue
         x = round(left + (t-start)/window_seconds * (right-left))
         y = round(bottom - (v-lo)/(hi-lo) * (bottom-top))
+        color = (RED if v < LOW_PERCENT else GREEN) if percent else AMBER
         if previous:
-            draw.line((previous, (x, y)), fill="#82e2c2", width=4)
-        draw.ellipse((x-2,y-2,x+2,y+2), fill="#82e2c2")
-        previous = (x, y)
+            px, py, pv = previous
+            if percent and (pv < LOW_PERCENT) != (v < LOW_PERCENT):
+                f = (LOW_PERCENT - pv) / (v - pv)
+                cross = (round(px + f*(x-px)), round(py + f*(y-py)))
+                draw.line(((px, py), cross), fill=RED if pv < LOW_PERCENT else GREEN, width=4)
+                px, py = cross
+            draw.line(((px, py), (x, y)), fill=color, width=4)
+        draw.ellipse((x-2,y-2,x+2,y+2), fill=color)
+        previous = (x, y, v)
     if not values:
         draw.text((left+5, top+15), "No valid readings", font=font, fill="white")
+    return image
+
+
+def summary(reading, technical, small, large):
+    image = Image.new("RGB", (320, 240), BG)
+    draw = ImageDraw.Draw(image)
+    title = "Sensor details" if technical else "Soil moisture"
+    draw.text((12, 8), title.upper(), font=small, fill="white")
+    draw.line((12, 37, 308, 37), fill="#365048")
+    if technical:
+        lines = ["Waiting for a packet"]
+        if reading:
+            mean = f"{reading.mean:.4f} µs" if reading.mean is not None else "—"
+            lines = [f"Node   {reading.node}", f"Session   {reading.session}",
+                     f"Seq   {reading.seq}     Status   {reading.status}",
+                     f"Valid samples   {reading.valid}/10", f"Mean   {mean}",
+                     reading.stamp.strftime("%d %b %Y   %H:%M:%S")]
+        for index, line in enumerate(lines):
+            draw.text((12, 47 + 30*index), line, font=small, fill="white")
+        return image
+    ring = (8, 52, 181, 225)
+    draw.ellipse(ring, outline="#344740", width=11)
+    value, color = "—", "#a9b5b1"
+    if reading and reading.mean is not None:
+        pct = moisture(reading.mean)
+        color = RED if pct < LOW_PERCENT else GREEN
+        value = f"{pct:.1f}%"
+        if pct < LOW_PERCENT and round(pct, 1) == LOW_PERCENT:
+            value = f"<{LOW_PERCENT}%"
+        if pct:
+            draw.arc(ring, -90, -90 + float(pct)*3.6, fill=color, width=11)
+    draw.text((95, 139), value, font=large, fill=color, anchor="mm")
+    draw.text((193, 64), "Sensor", font=small, fill="#acc0b6")
+    draw.text((193, 89), reading.node[-6:] if reading else "—", font=small, fill="white")
+    draw.text((193, 133), "Last packet", font=small, fill="#acc0b6")
+    if reading:
+        draw.multiline_text((193, 158), reading.stamp.strftime("%d %b %Y\n%H:%M:%S"), font=small, fill="white")
     return image
 
 
@@ -125,7 +197,7 @@ def show_until_timeout(deadline):
     GPIO.setup(27, GPIO.IN, pull_up_down=GPIO.PUD_UP)
     stable = candidate = GPIO.input(27)
     changed = time.monotonic()
-    history = False
+    page = 0
     source = readings(LOG)
     previous = None
     reading = None
@@ -141,30 +213,20 @@ def show_until_timeout(deadline):
         elif level != stable and tick - changed >= 0.05:
             stable = level
             if level == GPIO.LOW:
-                history = not history
+                page = (page + 1) % 4
                 deadline = tick + DISPLAY_ON_SECONDS
         if tick >= next_read:
             reading = next(source)
             next_read = tick + 2
         now = time.time()
-        key = (reading, history, int(now // 60) if history else None)
+        key = (reading, page, int(now // 60) if page in (1, 2) else None)
         if previous == key:
             continue
         previous = key
-        if history:
-            panel.display(graph(LOG, reading[0] if reading else "------", now, small))
-            continue
-        image = Image.new("RGB", (320, 240), "#10252b")
-        draw = ImageDraw.Draw(image)
-        node, mean, stamp = reading or ("------", None, None)
-        draw.text((18, 12), f"Sensor  {node}", font=small, fill="#82e2c2")
-        draw.line((18, 46, 302, 46), fill="#48636b")
-        draw.text((18, 65), "Average charge time", font=small, fill="white")
-        value = f"{mean:.4f} µs" if mean is not None else ("Failed" if stamp else "Waiting")
-        draw.text((18, 91), value, font=large, fill="white")
-        draw.text((18, 165), "Last packet", font=small, fill="#82e2c2")
-        draw.text((18, 193), stamp.strftime("%d %b %Y  %H:%M:%S") if stamp else "—",
-                  font=small, fill="white")
+        if page in (1, 2):
+            image = graph(LOG, reading.node if reading else "", now, small, percent=page == 1)
+        else:
+            image = summary(reading, page == 3, small, large)
         panel.display(image)
 
 

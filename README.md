@@ -47,3 +47,12 @@ starts off. Press GPIO27 to wake the current reading; further presses toggle
 views and restart the timeout. Set DISPLAY_ON_SECONDS in display.py to change
 the 30-second timeout. New readings refresh the screen within the active period.
 The display service parks CE0, MOSI, SCLK, DC and reset low before cutting VCC.
+
+## Pages and calibration
+
+Wake opens the moisture gauge. Each press advances through moisture history,
+charge-time history, sensor details and back to the gauge. Both graphs use
+HISTORY_HOURS. Moisture scales the valid batch mean linearly from DRY_US
+(2 µs, 0%) to WET_US (31 µs, 100%) and clamps to that range. Below LOW_PERCENT
+(10%) the gauge and moisture trace turn red. Missing means show a dash and
+break the trace. Calibration is currently local to the display.
