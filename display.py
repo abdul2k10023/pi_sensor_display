@@ -1,5 +1,6 @@
 """Show the latest completed Thread batch on a landscape ST7789 panel."""
 from dataclasses import dataclass
+import json
 import os
 import subprocess
 import signal
@@ -59,35 +60,96 @@ def parse(line):
         return Reading(match[2].decode().upper(), mean, stamp, int(match[3]), int(match[4]), int(match[5]), len(valid))
 
 
-def readings(path):
-    latest = None
-    cursor = None
-    offset = 0
-    # Recover the last reading even immediately after rotation.
-    for file in sorted(path.parent.glob(path.name + ".[1-3]"), reverse=True):
-        try:
-            with file.open("rb") as stream:
-                for line in stream:
-                    latest = parse(line) or latest
-        except FileNotFoundError:
-            pass
-    while True:
-        try:
-            with path.open("rb") as stream:
-                stat = os.fstat(stream.fileno())
-                if cursor != stat.st_ino or stat.st_size < offset:
-                    offset = 0
-                cursor = stat.st_ino
-                stream.seek(offset)
-                for line in stream:
-                    if not line.endswith(b"\n"):
-                        break
-                    offset += len(line)
-                    latest = parse(line) or latest
-        except FileNotFoundError:
-            pass
-        yield latest
+REGISTRY = Path.home() / ".local/state/pi_sensor_display/sensors.json"
+EVENT = re.compile(rb"(Discovered|OPEN_ACK|OPEN) node=([0-9a-f]{16})")
+TIMEOUT = re.compile(rb"timeout_s=([0-9.]+)")
+REOPEN = re.compile(rb"No recent DATA from ([0-9a-f]{16})")
 
+
+def apply_event(nodes, line):
+    stamp, msg = line[:23], line[24:]
+    if msg.startswith(b"UDP ["):
+        for sensor in nodes.values():
+            sensor["expires"] = 0
+        return
+    reading = parse(line)
+    event = EVENT.match(msg)
+    reopen = REOPEN.match(msg)
+    if reading:
+        node = reading.node
+    elif event:
+        node = event[2].decode().upper()
+    elif reopen:
+        node = reopen[1].decode().upper()
+    else:
+        return
+    sensor = nodes.setdefault(node, {"expires": 0, "timeout": 1320, "data": ""})
+    if reading:
+        sensor["data"] = line.decode()
+        sensor["expires"] = reading.stamp.timestamp() + sensor["timeout"]
+    elif event and event[1] == b"OPEN_ACK":
+        timeout = TIMEOUT.search(msg)
+        if timeout:
+            sensor["timeout"] = float(timeout[1])
+        sensor["expires"] = datetime.strptime(stamp.decode(), "%Y-%m-%d %H:%M:%S,%f").timestamp() + sensor["timeout"]
+    elif reopen or (event and event[1] == b"OPEN"):
+        sensor["expires"] = 0
+
+
+def load_registry():
+    try:
+        return json.loads(REGISTRY.read_text())
+    except FileNotFoundError:
+        return {"nodes": {}, "offsets": {}}
+
+
+def refresh(state):
+    offsets = {}
+    files = [*sorted(LOG.parent.glob(LOG.name + ".[1-3]"), reverse=True), LOG]
+    for path in files:
+        try:
+            stream = path.open("rb")
+        except FileNotFoundError:
+            continue
+        with stream:
+            stat = os.fstat(stream.fileno())
+            key = str(stat.st_ino)
+            start = state["offsets"].get(key, 0)
+            stream.seek(start if start <= stat.st_size else 0)
+            pos = stream.tell()
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                apply_event(state["nodes"], line)
+                pos += len(line)
+            offsets[key] = pos
+    if offsets != state["offsets"]:
+        REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+        tmp = REGISTRY.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"nodes": state["nodes"], "offsets": offsets}))
+        tmp.replace(REGISTRY)
+        state["offsets"] = offsets
+
+
+def home(nodes, order, selected, now, font):
+    image = Image.new("RGB", (320, 240), BG)
+    draw = ImageDraw.Draw(image)
+    draw.text((10, 7), f"SENSORS   {len(order)}", font=font, fill="white")
+    if not order:
+        draw.text((12, 88), "Waiting for sensors", font=font, fill="white")
+    start = max(0, order.index(selected) - 2) if order else 0
+    for i, node in enumerate(order[start:start+3]):
+        y = 40 + i*55
+        sensor = nodes[node]
+        if node == selected:
+            draw.rounded_rectangle((6,y,313,y+51), radius=7, fill="#2b443a")
+        online = sensor["expires"] > now
+        draw.text((14,y+1), node[-6:], font=font, fill="white")
+        draw.text((210,y+1), "Online" if online else "Offline", font=font, fill=GREEN if online else "#adbbb6")
+        stamp = sensor["data"][:19] or "No packet yet"
+        draw.text((14,y+25), stamp, font=font, fill="#bdcac4")
+    draw.text((10,211), "Click: next   ·   Double: open", font=font, fill="#bdcac4")
+    return image
 
 
 def graph(path, node, now, font, percent):
@@ -197,8 +259,11 @@ def show_until_timeout(deadline):
     GPIO.setup(27, GPIO.IN, pull_up_down=GPIO.PUD_UP)
     stable = candidate = GPIO.input(27)
     changed = time.monotonic()
-    page = 0
-    source = readings(LOG)
+    page = -1
+    selected = None
+    pending = None
+    nodes = {}
+    order = []
     previous = None
     reading = None
     next_read = 0
@@ -207,24 +272,42 @@ def show_until_timeout(deadline):
         tick = time.monotonic()
         if tick >= deadline:
             return
+        if pending is not None and tick > pending:
+            if page < 0 and order:
+                selected = order[(order.index(selected) + 1) % len(order)]
+            elif page >= 0:
+                page = (page + 1) % 4
+            pending = None
         level = GPIO.input(27)
         if level != candidate:
             candidate, changed = level, tick
         elif level != stable and tick - changed >= 0.05:
             stable = level
             if level == GPIO.LOW:
-                page = (page + 1) % 4
+                if pending is None:
+                    pending = tick + 0.35
+                else:
+                    if selected:
+                        page = 0 if page < 0 else -1
+                    pending = None
                 deadline = tick + DISPLAY_ON_SECONDS
         if tick >= next_read:
-            reading = next(source)
+            nodes = load_registry()["nodes"]
             next_read = tick + 2
         now = time.time()
-        key = (reading, page, int(now // 60) if page in (1, 2) else None)
+        order = sorted(nodes, key=lambda n: (nodes[n]["expires"] <= now, n))
+        if selected is None and order:
+            selected = order[0]
+        reading = parse(nodes[selected]["data"].encode()) if selected else None
+        rows = tuple((n, nodes[n]["expires"] > now, nodes[n]["data"][:23]) for n in order) if page < 0 else ()
+        key = (selected, rows, reading, page, int(now // 60) if page in (1, 2) else None)
         if previous == key:
             continue
         previous = key
-        if page in (1, 2):
-            image = graph(LOG, reading.node if reading else "", now, small, percent=page == 1)
+        if page < 0:
+            image = home(nodes, order, selected, now, small)
+        elif page in (1, 2):
+            image = graph(LOG, selected, now, small, percent=page == 1)
         else:
             image = summary(reading, page == 3, small, large)
         panel.display(image)
@@ -240,11 +323,21 @@ def main():
     GPIO.setup(27, GPIO.IN, pull_up_down=GPIO.PUD_UP)
     park_signals()
     GPIO.setup(POWER_PIN, GPIO.OUT, initial=GPIO.LOW)
+    state = load_registry()
+    next_scan = 0
+
+    def poll():
+        nonlocal next_scan
+        if time.monotonic() >= next_scan:
+            refresh(state)
+            next_scan = time.monotonic() + 2
+        time.sleep(0.02)
+
     while True:
         while GPIO.input(27) == GPIO.LOW:
-            time.sleep(0.02)
+            poll()
         while GPIO.input(27) == GPIO.HIGH:
-            time.sleep(0.02)
+            poll()
         time.sleep(0.05)
         if GPIO.input(27) == GPIO.HIGH:
             continue
@@ -255,7 +348,11 @@ def main():
             subprocess.run(["pinctrl", "set", "8", "op", "dh"], check=True)
             subprocess.run(["pinctrl", "set", "10,11", "a0"], check=True)
             # Finish luma's per-device exit hooks before switching power off.
-            subprocess.run([sys.executable, __file__, "--awake", str(deadline)], check=True)
+            with subprocess.Popen([sys.executable, __file__, "--awake", str(deadline)]) as child:
+                while child.poll() is None:
+                    poll()
+                if child.returncode:
+                    raise RuntimeError(f"Display exited with status {child.returncode}")
         finally:
             park_signals()
             GPIO.output(POWER_PIN, GPIO.LOW)

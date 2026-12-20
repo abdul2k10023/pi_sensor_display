@@ -50,9 +50,17 @@ The display service parks CE0, MOSI, SCLK, DC and reset low before cutting VCC.
 
 ## Pages and calibration
 
-Wake opens the moisture gauge. Each press advances through moisture history,
+Entering a sensor opens the moisture gauge. Each press advances through moisture history,
 charge-time history, sensor details and back to the gauge. Both graphs use
 HISTORY_HOURS. Moisture scales the valid batch mean linearly from DRY_US
 (2 µs, 0%) to WET_US (31 µs, 100%) and clamps to that range. Below LOW_PERCENT
 (10%) the gauge and moisture trace turn red. Missing means show a dash and
 break the trace. Calibration is currently local to the display.
+
+## Sensor selection
+
+Wake opens Home. Click to highlight the next sensor, then double-click within
+350 ms to enter it. Click to cycle its four pages; double-click to return Home.
+Sensors are sorted online first. Offline sensors keep their last packet.
+The service reads the collector log and rotations incrementally and stores known
+nodes and read positions atomically in ~/.local/state/pi_sensor_display/sensors.json.
