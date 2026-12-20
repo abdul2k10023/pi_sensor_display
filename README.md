@@ -39,3 +39,11 @@ four-pixel line connects valid batch means. All-failed batches break the line.
 
 To change the graph duration, edit `HISTORY_HOURS` at the top of `display.py`
 on the Pi, then run `sudo systemctl restart sensor-display`.
+
+## Button wake and LCD power
+
+BCM17 (physical pin 11) controls the active-high high-side switch. The LCD
+starts off. Press GPIO27 to wake the current reading; further presses toggle
+views and restart the timeout. Set DISPLAY_ON_SECONDS in display.py to change
+the 30-second timeout. New readings refresh the screen within the active period.
+The display service parks CE0, MOSI, SCLK, DC and reset low before cutting VCC.

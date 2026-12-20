@@ -1,5 +1,8 @@
 """Show the latest completed Thread batch on a landscape ST7789 panel."""
 import os
+import subprocess
+import signal
+import sys
 import RPi.GPIO as GPIO
 import re
 import time
@@ -12,6 +15,9 @@ from luma.core.interface.serial import spi
 from luma.lcd.device import st7789
 
 HISTORY_HOURS = 24  # Graph window in hours; use a positive number.
+
+DISPLAY_ON_SECONDS = 30
+POWER_PIN = 17
 
 LOG = Path.home() / "sensor_collector.log"
 DATA = re.compile(rb"([\d-]+ [\d:,]+) DATA version=2 node=([0-9a-f]{16}) session=\d+ seq=\d+ status=-?\d+ us=(-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){9})\n")
@@ -111,7 +117,7 @@ def graph(path, node, now, font):
     return image
 
 
-def main():
+def show_until_timeout(deadline):
     panel = st7789(spi(port=0, device=0, gpio_DC=25, gpio_RST=24), width=320, height=240)
     font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
     small, large = (ImageFont.truetype(font, size) for size in (19, 40))
@@ -127,6 +133,8 @@ def main():
     while True:
         time.sleep(0.02)
         tick = time.monotonic()
+        if tick >= deadline:
+            return
         level = GPIO.input(27)
         if level != candidate:
             candidate, changed = level, tick
@@ -134,6 +142,7 @@ def main():
             stable = level
             if level == GPIO.LOW:
                 history = not history
+                deadline = tick + DISPLAY_ON_SECONDS
         if tick >= next_read:
             reading = next(source)
             next_read = tick + 2
@@ -159,5 +168,43 @@ def main():
         panel.display(image)
 
 
+def park_signals():
+    # Keep LCD inputs low while its supply is off.
+    subprocess.run(["pinctrl", "set", "8,10,11,24,25", "op", "dl"], check=True)
+
+
+def main():
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(27, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+    park_signals()
+    GPIO.setup(POWER_PIN, GPIO.OUT, initial=GPIO.LOW)
+    while True:
+        while GPIO.input(27) == GPIO.LOW:
+            time.sleep(0.02)
+        while GPIO.input(27) == GPIO.HIGH:
+            time.sleep(0.02)
+        time.sleep(0.05)
+        if GPIO.input(27) == GPIO.HIGH:
+            continue
+        deadline = time.monotonic() + DISPLAY_ON_SECONDS
+        try:
+            GPIO.output(POWER_PIN, GPIO.HIGH)
+            time.sleep(0.12)
+            subprocess.run(["pinctrl", "set", "8", "op", "dh"], check=True)
+            subprocess.run(["pinctrl", "set", "10,11", "a0"], check=True)
+            # Finish luma's per-device exit hooks before switching power off.
+            subprocess.run([sys.executable, __file__, "--awake", str(deadline)], check=True)
+        finally:
+            park_signals()
+            GPIO.output(POWER_PIN, GPIO.LOW)
+
+
 if __name__ == "__main__":
-    main()
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    if sys.argv[1:2] == ["--awake"]:
+        show_until_timeout(float(sys.argv[2]))
+    else:
+        main()
