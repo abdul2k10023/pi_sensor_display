@@ -42,10 +42,15 @@ on the Pi, then run `sudo systemctl restart sensor-display`.
 
 ## Button wake and LCD power
 
-BCM17 (physical pin 11) controls the active-high high-side switch. The LCD
-starts off. Press GPIO27 to wake the current reading; further presses toggle
-views and restart the timeout. Set DISPLAY_ON_SECONDS in display.py to change
-the 30-second timeout. New readings refresh the screen within the active period.
+BCM17 (physical pin 11) controls the active-high high-side switch. With
+`DISPLAY_ALWAYS_ON = True` (the current default), the LCD starts automatically
+and stays on. GPIO27 remains available for sensor selection and page navigation;
+no button press is required to power the display, and inactivity does not turn
+it off. New readings continue refreshing while the display is on.
+
+To restore button wake and automatic power-off, set `DISPLAY_ALWAYS_ON = False`
+in display.py and restart `sensor-display`. `DISPLAY_ON_SECONDS` controls the
+30-second timeout in that mode.
 The display service parks CE0, MOSI, SCLK, DC and reset low before cutting VCC.
 
 ## Pages and calibration

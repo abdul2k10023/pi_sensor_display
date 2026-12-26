@@ -19,6 +19,8 @@ from luma.lcd.device import st7789
 HISTORY_HOURS = 24  # Graph window in hours; use a positive number.
 
 DISPLAY_ON_SECONDS = 30
+# Temporary always-on mode: bypass button wake and automatic power-off.
+DISPLAY_ALWAYS_ON = True
 POWER_PIN = 17
 DRY_US = Decimal("2")
 WET_US = Decimal("31")
@@ -270,7 +272,7 @@ def show_until_timeout(deadline):
     while True:
         time.sleep(0.02)
         tick = time.monotonic()
-        if tick >= deadline:
+        if not DISPLAY_ALWAYS_ON and tick >= deadline:
             return
         if pending is not None and tick > pending:
             if page < 0 and order:
@@ -290,7 +292,8 @@ def show_until_timeout(deadline):
                     if selected:
                         page = 0 if page < 0 else -1
                     pending = None
-                deadline = tick + DISPLAY_ON_SECONDS
+                if not DISPLAY_ALWAYS_ON:
+                    deadline = tick + DISPLAY_ON_SECONDS
         if tick >= next_read:
             nodes = load_registry()["nodes"]
             next_read = tick + 2
@@ -334,14 +337,15 @@ def main():
         time.sleep(0.02)
 
     while True:
-        while GPIO.input(27) == GPIO.LOW:
-            poll()
-        while GPIO.input(27) == GPIO.HIGH:
-            poll()
-        time.sleep(0.05)
-        if GPIO.input(27) == GPIO.HIGH:
-            continue
-        deadline = time.monotonic() + DISPLAY_ON_SECONDS
+        if not DISPLAY_ALWAYS_ON:
+            while GPIO.input(27) == GPIO.LOW:
+                poll()
+            while GPIO.input(27) == GPIO.HIGH:
+                poll()
+            time.sleep(0.05)
+            if GPIO.input(27) == GPIO.HIGH:
+                continue
+        deadline = float("inf") if DISPLAY_ALWAYS_ON else time.monotonic() + DISPLAY_ON_SECONDS
         try:
             GPIO.output(POWER_PIN, GPIO.HIGH)
             time.sleep(0.12)
