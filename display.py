@@ -20,8 +20,6 @@ HISTORY_HOURS = 24  # Graph window in hours; use a positive number.
 
 DISPLAY_ON_SECONDS = 30
 POWER_PIN = 17
-DRY_US = Decimal("2")
-WET_US = Decimal("31")
 LOW_PERCENT = 10
 GREEN = "#50de88"
 RED = "#ff646e"
@@ -29,8 +27,16 @@ AMBER = "#ffc267"
 BG = "#101b18"
 
 
-def moisture(mean):
-    return min(Decimal(100), max(Decimal(0), (mean - DRY_US) * 100 / (WET_US - DRY_US)))
+def limits_at(history, session, stamp):
+    for when, sid, limits in reversed(history):
+        if sid == session and when <= stamp:
+            return limits
+    return None
+
+
+def moisture(mean, limits):
+    dry, wet = limits
+    return min(Decimal(100), max(Decimal(0), (mean * 10000 - dry) * 100 / (wet - dry)))
 
 
 @dataclass(frozen=True)
@@ -88,6 +94,14 @@ def apply_event(nodes, line):
         sensor["data"] = line.decode()
         sensor["expires"] = reading.stamp.timestamp() + sensor["timeout"]
     elif event and event[1] == b"OPEN_ACK":
+        session = re.search(rb" session=(\d+)", msg)
+        pair = re.search(rb" dry_1e4_us=(\d+) wet_1e4_us=(\d+)\s*$", msg)
+        limits = list(map(int, pair.groups())) if pair else None
+        if session and (limits is None or 0 <= limits[0] < limits[1] <= 100_000_000):
+            history = sensor.setdefault("calibrations", [])
+            event = [stamp.decode(), int(session[1]), limits]
+            if not history or history[-1][1:] != event[1:]:
+                history.append(event)
         timeout = TIMEOUT.search(msg)
         if timeout:
             sensor["timeout"] = float(timeout[1])
@@ -152,7 +166,7 @@ def home(nodes, order, selected, now, font):
     return image
 
 
-def graph(path, node, now, font, percent):
+def graph(path, node, now, font, percent, history):
     window_seconds = HISTORY_HOURS * 3600
     if window_seconds <= 0:
         raise ValueError("HISTORY_HOURS must be positive")
@@ -168,7 +182,8 @@ def graph(path, node, now, font, percent):
                         if start <= t <= now:
                             value = row.mean
                             if percent and value is not None:
-                                value = moisture(value)
+                                limits = limits_at(history, row.session, line[:23].decode())
+                                value = moisture(value, limits) if limits else None
                             points.append((t, float(value) if value is not None else None))
         except FileNotFoundError:
             pass
@@ -214,7 +229,7 @@ def graph(path, node, now, font, percent):
     return image
 
 
-def summary(reading, technical, small, large):
+def summary(reading, technical, small, large, limits):
     image = Image.new("RGB", (320, 240), BG)
     draw = ImageDraw.Draw(image)
     title = "Sensor details" if technical else "Soil moisture"
@@ -234,8 +249,10 @@ def summary(reading, technical, small, large):
     ring = (8, 52, 181, 225)
     draw.ellipse(ring, outline="#344740", width=11)
     value, color = "—", "#a9b5b1"
-    if reading and reading.mean is not None:
-        pct = moisture(reading.mean)
+    if not limits:
+        draw.text((95, 169), "Uncalibrated", font=small, fill=color, anchor="mm")
+    if limits and reading and reading.mean is not None:
+        pct = moisture(reading.mean, limits)
         color = RED if pct < LOW_PERCENT else GREEN
         value = f"{pct:.1f}%"
         if pct < LOW_PERCENT and round(pct, 1) == LOW_PERCENT:
@@ -300,16 +317,18 @@ def show_until_timeout(deadline):
             selected = order[0]
         reading = parse(nodes[selected]["data"].encode()) if selected else None
         rows = tuple((n, nodes[n]["expires"] > now, nodes[n]["data"][:23]) for n in order) if page < 0 else ()
-        key = (selected, rows, reading, page, int(now // 60) if page in (1, 2) else None)
+        history = nodes.get(selected, {}).get("calibrations", [])
+        limits = history[-1][2] if history and reading and history[-1][1] == reading.session else None
+        key = (selected, history, rows, reading, page, int(now // 60) if page in (1, 2) else None)
         if previous == key:
             continue
         previous = key
         if page < 0:
             image = home(nodes, order, selected, now, small)
         elif page in (1, 2):
-            image = graph(LOG, selected, now, small, percent=page == 1)
+            image = graph(LOG, selected, now, small, percent=page == 1, history=history)
         else:
-            image = summary(reading, page == 3, small, large)
+            image = summary(reading, page == 3, small, large, limits)
         panel.display(image)
 
 
