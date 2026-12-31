@@ -51,7 +51,7 @@ class Reading:
     status: int
     valid: int
 
-LOG = Path.home() / "sensor_collector.log"
+LOG = Path.home() / "workspace" / "log" / "sensor_collector.log"
 DATA = re.compile(rb"([\d-]+ [\d:,]+) DATA version=2 node=([0-9a-f]{16}) session=(\d+) seq=(\d+) status=(-?\d+) us=(-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){9})\n")
 
 

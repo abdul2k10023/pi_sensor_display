@@ -2,7 +2,7 @@
 Description=Moisture sensor LCD
 [Service]
 User=abdul
-ExecStart=/usr/bin/python3 /home/abdul/pi_sensor_display/display.py
+ExecStart=/usr/bin/python3 /home/abdul/workspace/pi_sensor_display/display.py
 Restart=on-failure
 RestartSec=10
 [Install]
