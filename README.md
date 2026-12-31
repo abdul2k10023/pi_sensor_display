@@ -69,3 +69,5 @@ Wake opens Home. Click to highlight the next sensor, then double-click within
 Sensors are sorted online first. Offline sensors keep their last packet.
 The service reads the collector log and rotations incrementally and stores known
 nodes and read positions atomically in ~/.local/state/pi_sensor_display/sensors.json.
+
+Sensor details shows the dry and wet limits in µs and the Pi local receipt time of the calibration update. A handshake alone supplies no button-event timestamp.

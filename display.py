@@ -69,7 +69,7 @@ def parse(line):
 
 
 REGISTRY = Path.home() / ".local/state/pi_sensor_display/sensors.json"
-EVENT = re.compile(rb"(Discovered|OPEN_ACK|OPEN) node=([0-9a-f]{16})")
+EVENT = re.compile(rb"(Discovered|OPEN_ACK|OPEN|CAL) node=([0-9a-f]{16})")
 TIMEOUT = re.compile(rb"timeout_s=([0-9.]+)")
 REOPEN = re.compile(rb"No recent DATA from ([0-9a-f]{16})")
 
@@ -95,6 +95,12 @@ def apply_event(nodes, line):
     if reading:
         sensor["data"] = line.decode()
         sensor["expires"] = reading.stamp.timestamp() + sensor["timeout"]
+    elif event and event[1] == b"CAL":
+        fields = dict(token.split(b"=", 1) for token in msg.split()[1:])
+        pair = [int(fields[k]) for k in (b"dry_1e4_us", b"wet_1e4_us")]
+        sid = int(fields[b"session"])
+        sensor["cal_event"] = [sid, pair, stamp.decode()]
+        sensor.setdefault("calibrations", []).append([stamp.decode(), sid, pair if min(pair) >= 0 else None])
     elif event and event[1] == b"OPEN_ACK":
         session = re.search(rb" session=(\d+)", msg)
         pair = re.search(rb" dry_1e4_us=(\d+) wet_1e4_us=(\d+)\s*$", msg)
@@ -231,7 +237,7 @@ def graph(path, node, now, font, percent, history):
     return image
 
 
-def summary(reading, technical, small, large, limits):
+def summary(reading, technical, small, large, limits, received=None):
     image = Image.new("RGB", (320, 240), BG)
     draw = ImageDraw.Draw(image)
     title = "Sensor details" if technical else "Soil moisture"
@@ -240,13 +246,15 @@ def summary(reading, technical, small, large, limits):
     if technical:
         lines = ["Waiting for a packet"]
         if reading:
-            mean = f"{reading.mean:.4f} µs" if reading.mean is not None else "—"
             lines = [f"Node   {reading.node}", f"Session   {reading.session}",
                      f"Seq   {reading.seq}     Status   {reading.status}",
-                     f"Valid samples   {reading.valid}/10", f"Mean   {mean}",
-                     reading.stamp.strftime("%d %b %Y   %H:%M:%S")]
+                     reading.stamp.strftime("Packet   %d %b %Y %H:%M:%S")]
+        for label, raw in zip(("Dry", "Wet"), limits or (-1, -1)):
+            value = f"{raw / 10000:.4f} µs" if raw >= 0 else "Unset"
+            lines.append(f"{label}   {value}")
+        lines.append("Cal rx  " + (received[:19] if received else "Unknown"))
         for index, line in enumerate(lines):
-            draw.text((12, 47 + 30*index), line, font=small, fill="white")
+            draw.text((12, 43 + 27*index), line, font=small, fill="white")
         return image
     ring = (8, 52, 181, 225)
     draw.ellipse(ring, outline="#344740", width=11)
@@ -321,8 +329,9 @@ def show_until_timeout(deadline):
         reading = parse(nodes[selected]["data"].encode()) if selected else None
         rows = tuple((n, nodes[n]["expires"] > now, nodes[n]["data"][:23]) for n in order) if page < 0 else ()
         history = nodes.get(selected, {}).get("calibrations", [])
-        limits = history[-1][2] if history and reading and history[-1][1] == reading.session else None
-        key = (selected, history, rows, reading, page, int(now // 60) if page in (1, 2) else None)
+        limits = limits_at(history, reading.session, nodes[selected]["data"][:23]) if reading else None
+        event = nodes.get(selected, {}).get("cal_event")
+        key = (selected, event, history, rows, reading, page, int(now // 60) if page in (1, 2) else None)
         if previous == key:
             continue
         previous = key
@@ -331,7 +340,11 @@ def show_until_timeout(deadline):
         elif page in (1, 2):
             image = graph(LOG, selected, now, small, percent=page == 1, history=history)
         else:
-            image = summary(reading, page == 3, small, large, limits)
+            tech_pair = history[-1][2] if history else None
+            receipt = None
+            if event and history and event[0] == history[-1][1] and event[2] == history[-1][0]:
+                tech_pair, receipt = event[1:]
+            image = summary(reading, page == 3, small, large, tech_pair if page == 3 else limits, receipt)
         panel.display(image)
 
 
